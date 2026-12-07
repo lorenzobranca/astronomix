@@ -124,6 +124,31 @@ class ChemistryConfig(NamedTuple):
     # at 3e11 s = 0.11 code units): e.g. a 0.18 code-unit accumulated step as two
     # passes of 0.09. Dense cells pay the same n passes of their hydro dt / n.
     chemistry_call_splits: int = 1
+    # --- consistent advection of the species ---
+    # The finite-volume scheme limits the slope of every species on its own, so
+    # the slopes of the species that share an element need not add up to the
+    # slope of the element. The atoms of an element (and the net charge) of a cell
+    # then drift away from the gas they belong to, although their totals over the
+    # grid are conserved. With this switch the limited slopes of the species are
+    # corrected in every cell so that each linear combination listed below is
+    # advected exactly as a passive scalar of its own (see
+    # ``reconstruction._make_species_gradients_consistent``). False = the slopes
+    # are left as the limiter returns them (original behaviour).
+    consistent_advection: bool = False
+    # One tuple per conserved linear combination of the species (an element, the
+    # net charge), each holding one coefficient per species in the order of
+    # ``species_names``: the number of atoms of the element in the species, or its
+    # charge. Static (hashable) because the coefficients are constants of the
+    # compiled update. Filled by ``setup_helpers.enable_consistent_advection``.
+    advection_conserved_combinations: Tuple[Tuple[float, ...], ...] = ()
+    # With the per-step hard floor of the density, scale the species of a floored
+    # cell with its density, so that the gas the floor adds has the composition of
+    # the cell. False = the floor raises the density only (original behaviour),
+    # which leaves a floored cell with fewer nuclei than its density implies.
+    # The same switch acts on the reset of a non-finite cell to the floor state
+    # (thermochemistry runs): the cell then gets the composition it had at the
+    # start of the step instead of no species.
+    species_follow_density_floor: bool = False
     # --- neural emulator (solver == EMULATOR) ---
     # "fcnn": one dense network on [state, tau, log10 nH] (CODES FullyConnected).
     # "multionet": a branch net on [state, log10 nH] and a trunk net on [tau] whose
@@ -170,12 +195,28 @@ class ChemistryConfig(NamedTuple):
     # the emulator result). The cores are ~0.5% of a 256^3 grid, so exact core
     # chemistry costs a small fraction of the full stiff run. 0 = off.
     stiff_core_capacity: int = 0
+    # Due-cell gather for the emulator under the density gate (2026-11-09): on the
+    # steps where only the gated cells react, gather them (up to this many per
+    # device per call) before the network evaluation instead of evaluating every
+    # cell and masking. 0 = evaluate every cell (the earlier behaviour). Exact.
+    emulator_due_capacity: int = 0
     # With the stiff-core hybrid: also re-solve the cells OUTSIDE the emulator's
     # training domain (which the domain guard would otherwise freeze) with the
     # stiff network. 2026-09-29: the density-floor / shocked void carries 10-35% of
     # the density hydrogen in its species, i.e. species n_H ~ 0.3-1 cm^-3, below the
     # pool of every emulator; frozen, it never cools behind the collision shock.
     stiff_outside_domain: bool = False
+    # Ionisation gate (with the density gate / stiff-core hybrid): cells at or above
+    # stiff_ionised_nh_cgs whose electron fraction x_e = n_e/n_H is at or above
+    # stiff_ionised_xe are treated like the cores (react every step; in the hybrid,
+    # solved by the stiff network). 2026-10-06: the emulator does not recombine
+    # over-ionised post-shock gas at 10-100 cm^-3 (truth -0.1..-1.4 dex per call,
+    # emulator ~0), and the warm ionised layer is advected into the cores. In the
+    # implicit reference no cell at n_H >= 10 cm^-3 ever exceeds x_e = 1.1e-4
+    # (99.9th percentile 8.5e-5 x X_H), so a gate at 2e-4 flags emulator errors only.
+    # 0 = off.
+    stiff_ionised_xe: float = 0.0
+    stiff_ionised_nh_cgs: float = 10.0
     # Stiff-core solver (2026-10-12): "diffrax" = the vmapped Kvaerno5 of _advance_single_cell; "warp" = the fused
     # per-cell Rosenbrock23 Warp kernel of _warp_stiff.py, 9-13x faster on the cores at the same tolerance. The kernel
     # closes over the concrete chemistry parameters, so it is built at set-up time (make_vector_field +
@@ -267,7 +308,10 @@ class ChemistryParams(NamedTuple):
     # --- neural emulator leaves (solver == EMULATOR); filled by attach_emulator ---
     # Dense layers W_i (out, in) and b_i, applied as act(W h + b); the last layer is linear.
     # For the "fcnn" architecture this is the whole network; for "multionet" it is the
-    # branch net and the trunk net rides in the two leaves below.
+    # branch net and the trunk net rides in the two leaves below. Their dtype (float64, or
+    # float32 with attach_emulator(network_dtype="float32"), or float32 hidden layers between
+    # float64 first and last layers with "mixed") is the precision each layer is evaluated
+    # in; all the other leaves stay float64.
     emulator_weights: Tuple[jnp.ndarray, ...] = ()
     emulator_biases: Tuple[jnp.ndarray, ...] = ()
     emulator_trunk_weights: Tuple[jnp.ndarray, ...] = ()

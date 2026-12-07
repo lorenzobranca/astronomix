@@ -318,6 +318,72 @@ def _species_hydrogen_and_charge(name):
     return counts.get("H", 0), charge
 
 
+def enable_consistent_advection(
+    chemistry_config: ChemistryConfig,
+    conserve_charge: bool = True,
+    species_follow_density_floor: bool = False,
+    conserved_combinations: Tuple[Tuple[float, ...], ...] = None,
+) -> ChemistryConfig:
+    """Advect the elements and the net charge of the species consistently.
+
+    The finite-volume scheme limits the slope of every species on its own, so
+    that the atoms of an element carried by the species of a cell drift away
+    from the gas of the cell, although the scheme conserves them over the grid.
+    This switches on the correction of the limited slopes that reconstructs
+    every element (and the net charge) as a passive scalar of its own; see
+    ``_make_species_gradients_consistent`` in the finite-volume reconstruction.
+
+    The elements and the charges are read from the species names of the
+    configuration, with element symbols in their usual capitalisation
+    (``"HCO+"``, ``"H3O+"``, ``"E"`` for the electron). For a network that names
+    its species differently, pass the combinations explicitly.
+
+    Args:
+        chemistry_config: The chemistry configuration, with its species names.
+        conserve_charge: Also advect the net charge consistently (ignored when
+            the network has no charged species).
+        species_follow_density_floor: Scale the species of a cell with its
+            density where the per-step hard floor raises the density, so that
+            the added gas has the composition of the cell; a non-finite cell
+            that is reset to the floor state keeps the composition it had at
+            the start of the step.
+        conserved_combinations: The conserved linear combinations of the
+            species, one tuple of coefficients per combination in the order of
+            the species, instead of the ones read from the names.
+
+    Returns:
+        The chemistry configuration with the consistent advection switched on.
+    """
+    species_names = chemistry_config.species_names
+
+    if conserved_combinations is None:
+        parsed = [_species_elements_and_charge(name) for name in species_names]
+        elements = sorted({element for counts, _ in parsed for element in counts})
+        combinations = [
+            tuple(float(counts.get(element, 0)) for counts, _ in parsed)
+            for element in elements
+        ]
+        charges = tuple(float(charge) for _, charge in parsed)
+        if conserve_charge and any(charge != 0.0 for charge in charges):
+            combinations.append(charges)
+    else:
+        combinations = [
+            tuple(float(coefficient) for coefficient in combination)
+            for combination in conserved_combinations
+        ]
+
+    if len(combinations) == 0:
+        raise ValueError("the species names give no element to advect consistently")
+    if any(len(combination) != len(species_names) for combination in combinations):
+        raise ValueError("every conserved combination needs one coefficient per species")
+
+    return chemistry_config._replace(
+        consistent_advection=True,
+        advection_conserved_combinations=tuple(combinations),
+        species_follow_density_floor=species_follow_density_floor,
+    )
+
+
 def attach_emulator(
     chemistry_config: ChemistryConfig,
     chemistry_params: ChemistryParams,
@@ -325,6 +391,7 @@ def attach_emulator(
     project_conservation: bool = True,
     dense_emulator_npz_path: str = None,
     dense_threshold_cgs: float = 0.0,
+    network_dtype: str = "float64",
 ) -> Tuple[ChemistryConfig, ChemistryParams]:
     """Replace the stiff solve by a neural emulator exported to npz.
 
@@ -357,12 +424,26 @@ def attach_emulator(
             and domain). See ``ChemistryConfig.emulator_dense_threshold_cgs``.
         dense_threshold_cgs: The density split [cm^-3]; required (> 0) with a dense
             model.
+        network_dtype: Precision in which the network(s) are stored and evaluated:
+            ``"float64"`` (default), ``"float32"``, or ``"mixed"`` (hidden layers in
+            float32, the first and the last layer of every stack in float64). Only
+            the dense layers run in it: the standardisation, the residual skip, the
+            conservation projection and the guards stay in double precision (see
+            ``_emulator_network``).
 
     Returns:
         The updated (config, params) with ``solver == EMULATOR``.
     """
     if not chemistry_config.thermochemistry:
         raise ValueError("the emulator predicts the temperature: enable thermochemistry")
+    if network_dtype not in ("float64", "float32", "mixed"):
+        raise ValueError(f"network_dtype must be 'float64', 'float32' or 'mixed', not {network_dtype!r}")
+
+    def layer_dtype(index, count):
+        """Precision of layer ``index`` of a stack of ``count`` layers."""
+        if network_dtype == "mixed":
+            return jnp.float64 if index in (0, count - 1) else jnp.float32
+        return jnp.dtype(network_dtype)
 
     def parse(path):
         """Load one exported model; returns (data, architecture, weights, biases, trunk_w, trunk_b)."""
@@ -376,8 +457,8 @@ def attach_emulator(
 
         def layers(prefix, count_key):
             count = int(data[count_key])
-            weights = tuple(jnp.asarray(data[f"{prefix}W{i}"], dtype=jnp.float64) for i in range(count))
-            biases = tuple(jnp.asarray(data[f"{prefix}b{i}"], dtype=jnp.float64) for i in range(count))
+            weights = tuple(jnp.asarray(data[f"{prefix}W{i}"], dtype=layer_dtype(i, count)) for i in range(count))
+            biases = tuple(jnp.asarray(data[f"{prefix}b{i}"], dtype=layer_dtype(i, count)) for i in range(count))
             return weights, biases
 
         n_quantities = len(names) + 1

@@ -337,11 +337,17 @@ def _emulator_activation(name):
 
 
 def _dense_stack(features, weights, biases, activation):
-    """``act(W h + b)`` through all but the last layer, which is linear."""
+    """``act(W h + b)`` through all but the last layer, which is linear.
+
+    Every layer runs in the precision of its own weights (the activations are
+    cast to it; a no-op when the precisions agree), so a stack may keep its first
+    and last layer in double precision and its hidden layers in single precision
+    (``attach_emulator(network_dtype="mixed")``).
+    """
     hidden = features
     for weight, bias in zip(weights[:-1], biases[:-1]):
-        hidden = activation(weight @ hidden + bias)
-    return weights[-1] @ hidden + biases[-1]
+        hidden = activation(weight @ jnp.asarray(hidden, dtype=weight.dtype) + bias)
+    return weights[-1] @ jnp.asarray(hidden, dtype=weights[-1].dtype) + biases[-1]
 
 
 def _emulator_network(state, tau, parameter, chemistry_config, chemistry_params):
@@ -364,14 +370,34 @@ def _emulator_network(state, tau, parameter, chemistry_config, chemistry_params)
     into ``n_quantities`` contiguous chunks (any remainder goes one-per-chunk to the
     first chunks, as CODES does) and dotted chunk by chunk. The fixed parameter is
     fed to the branch net (CODES ``params_branch=True``, the only layout exported).
+
+    The network is evaluated in the precision of its stored weights
+    (``attach_emulator(network_dtype=...)``): the inputs are cast to it here and
+    the output back to the precision of ``state``, so the residual skip and
+    everything around the network stay in the precision of the state. With
+    float64 weights (the default) both casts are no-ops. Exact single precision
+    changes one call of the v15 model by < 1e-6 dex (the call itself moves a cell
+    by ~1e-2 dex). On Ampere and later GPUs JAX runs single-precision products on
+    the TF32 tensor cores (about 11 significant bits per product): 4x faster per
+    call than float64 on an A100, with a per-call difference of ~2e-5 dex (99th
+    percentile) that accumulates in the slow species; keeping the first and last
+    layer in double precision (``network_dtype="mixed"``, 1.2 % of the products,
+    about 20 % of the call) cuts that drift tenfold. Exact single precision on a
+    GPU is obtained by tracing under ``jax.default_matmul_precision("highest")``
+    (or JAX_DEFAULT_MATMUL_PRECISION=highest), at 1.1-1.2x the speed of float64 on
+    an A100; the environment variable NVIDIA_TF32_OVERRIDE=0 has no effect here.
     """
     p = chemistry_params
     activation = _emulator_activation(chemistry_config.emulator_activation)
-    tau = jnp.reshape(tau, (1,))
-    parameter = jnp.reshape(parameter, (1,))
+    state_dtype = state.dtype
+    network_dtype = p.emulator_weights[0].dtype
+    state = jnp.asarray(state, dtype=network_dtype)
+    tau = jnp.reshape(jnp.asarray(tau, dtype=network_dtype), (1,))
+    parameter = jnp.reshape(jnp.asarray(parameter, dtype=network_dtype), (1,))
     if chemistry_config.emulator_architecture == "fcnn":
         features = jnp.concatenate([state, tau, parameter])
-        return _dense_stack(features, p.emulator_weights, p.emulator_biases, activation)
+        output = _dense_stack(features, p.emulator_weights, p.emulator_biases, activation)
+        return jnp.asarray(output, dtype=state_dtype)
     if chemistry_config.emulator_architecture == "multionet":
         branch = _dense_stack(
             jnp.concatenate([state, parameter]), p.emulator_weights, p.emulator_biases, activation
@@ -384,9 +410,10 @@ def _emulator_network(state, tau, parameter, chemistry_config, chemistry_params)
         bounds = [0]
         for size in sizes:
             bounds.append(bounds[-1] + size)
-        return jnp.stack(
+        output = jnp.stack(
             [jnp.dot(branch[lo:hi], trunk[lo:hi]) for lo, hi in zip(bounds[:-1], bounds[1:])]
         )
+        return jnp.asarray(output, dtype=state_dtype)
     raise ValueError(f"unknown emulator architecture {chemistry_config.emulator_architecture!r}")
 
 
@@ -671,6 +698,18 @@ def update_chemistry(
                 temperature_kelvin
                 >= chemistry_config.chemistry_subcycle_temperature_threshold_kelvin
             )
+        if chemistry_config.stiff_ionised_xe > 0 and chemistry_config.electron_index >= 0:
+            # Ionisation gate: over-ionised gas (x_e above the cold-gas equilibrium)
+            # at or above the gate density is treated like the cores (every step; the
+            # stiff network in the hybrid), because the emulator does not recombine it.
+            electron_density = (
+                primitive_state[registered_variables.chemistry_species_index + chemistry_config.electron_index]
+                * chemistry_params.number_density_unit_cgs
+            )
+            dense = dense | (
+                (hydrogen_nuclei_density >= chemistry_config.stiff_ionised_nh_cgs)
+                & (electron_density >= chemistry_config.stiff_ionised_xe * hydrogen_nuclei_density)
+            )
         time_step_per_cell = jnp.where(dense, time_step, accumulated_time_step)
         cell_active = time_step_per_cell > 0.0
         time_step_seconds_per_cell = time_step_per_cell * chemistry_params.time_unit_seconds
@@ -789,32 +828,77 @@ def update_chemistry(
     elif gated:
         splits = max(int(chemistry_config.chemistry_call_splits), 1)
         step_per_cell = time_step_seconds_per_cell.reshape(number_of_cells) / splits
+        active_per_cell = cell_active.reshape(number_of_cells)
 
-        def react_all(species_rows, temperature_rows):
-            if 0 < chunk_size < number_of_cells:
-                return jax.lax.map(
-                    lambda cell: react_one_cell(cell[0], cell[1], cell[2]),
-                    (species_rows, temperature_rows, step_per_cell),
-                    batch_size=chunk_size,
+        def react_rows(species_rows, temperature_rows, step_rows):
+            """``splits`` passes of ``react_one_cell`` over the given rows (vmapped, or
+            chunked with ``lax.map`` when they exceed the chunk size)."""
+            n_rows = species_rows.shape[0]
+
+            def one_pass(sp, tp):
+                if 0 < chunk_size < n_rows:
+                    return jax.lax.map(
+                        lambda cell: react_one_cell(cell[0], cell[1], cell[2]),
+                        (sp, tp, step_rows),
+                        batch_size=chunk_size,
+                    )
+                return jax.vmap(react_one_cell)(sp, tp, step_rows)
+
+            out = one_pass(species_rows, temperature_rows)
+            for _ in range(splits - 1):
+                # Further passes start from the previous pass's abundances and (with
+                # thermochemistry) temperature.
+                next_temperature = (
+                    out[:, number_of_species] if chemistry_config.thermochemistry else temperature_rows
                 )
-            return jax.vmap(react_one_cell)(species_rows, temperature_rows, step_per_cell)
+                out = one_pass(out[:, :number_of_species], next_temperature)
+            return out
 
-        reacted_per_cell = react_all(species_per_cell, temperature_per_cell)
-        for _ in range(splits - 1):
-            # Further passes start from the previous pass's abundances and (with
-            # thermochemistry) temperature.
-            next_temperature = (
-                reacted_per_cell[:, number_of_species]
-                if chemistry_config.thermochemistry else temperature_per_cell
-            )
-            reacted_per_cell = react_all(reacted_per_cell[:, :number_of_species], next_temperature)
         # Cells whose step is zero this call keep their pre-reaction state (the
         # emulator is not defined at a zero step; the stiff solve would be a no-op).
-        active_per_cell = cell_active.reshape(number_of_cells)
+        width = jax.eval_shape(
+            react_one_cell, species_per_cell[0], temperature_per_cell[0], step_per_cell[0]
+        ).shape[0]
         unreacted = jnp.concatenate(
             [species_per_cell, temperature_per_cell[:, None]], axis=1
-        )[:, : reacted_per_cell.shape[1]]
-        reacted_per_cell = jnp.where(active_per_cell[:, None], reacted_per_cell, unreacted)
+        )[:, :width]
+        due_capacity = (
+            int(chemistry_config.emulator_due_capacity) if chemistry_config.solver == EMULATOR else 0
+        )
+        if 0 < due_capacity < number_of_cells:
+            # Due-cell gather (2026-11-09). The diffuse clock is global, so a call is
+            # either a dense-only step (the cells at or above the gate, ~1% of the
+            # grid) or a due step (every cell). The network used to be evaluated on
+            # every cell and masked on both. Now, when the active cells fit the
+            # capacity, they are gathered into a fixed-size buffer (``nonzero(size=K)``
+            # pads with an out-of-range index: the gather clips to the last cell, the
+            # scatter drops it), reacted and scattered back; otherwise -- the due
+            # steps, or more active cells than the capacity -- the whole grid is
+            # reacted as before. The per-cell results are the same; the network is
+            # evaluated on 2.5-3x fewer cells over a run.
+            def _react_gathered(_):
+                due_index = jnp.nonzero(active_per_cell, size=due_capacity, fill_value=number_of_cells)[0]
+                reacted_rows = react_rows(
+                    species_per_cell[due_index], temperature_per_cell[due_index], step_per_cell[due_index]
+                )
+                return unreacted.at[due_index].set(reacted_rows, mode="drop")
+
+            def _react_everything(_):
+                return jnp.where(
+                    active_per_cell[:, None],
+                    react_rows(species_per_cell, temperature_per_cell, step_per_cell),
+                    unreacted,
+                )
+
+            reacted_per_cell = jax.lax.cond(
+                jnp.sum(active_per_cell) <= due_capacity, _react_gathered, _react_everything, None
+            )
+        else:
+            reacted_per_cell = jnp.where(
+                active_per_cell[:, None],
+                react_rows(species_per_cell, temperature_per_cell, step_per_cell),
+                unreacted,
+            )
         if chemistry_config.solver == EMULATOR and chemistry_config.stiff_core_capacity > 0:
             # Stiff-core hybrid: re-solve the dense cells with the stiff network. A
             # fixed-capacity gather keeps this jit-able: ``nonzero(size=K)`` pads

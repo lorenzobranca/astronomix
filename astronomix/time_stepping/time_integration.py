@@ -779,15 +779,63 @@ def _integrate_core(
                 primitive_state = primitive_state.at[velocity_component].set(
                     jnp.where(cell_finite, primitive_state[velocity_component], 0.0)
                 )
-            primitive_state = primitive_state.at[
-                species_start : species_start + number_of_species
-            ].set(
-                jnp.where(
+            # The reset replaces the gas of the cell by gas at the floor density.
+            # With ``species_follow_density_floor`` that gas has the composition
+            # the cell had at the start of the step, the last finite one, so the
+            # cell holds the nuclei its new density implies. Otherwise it holds
+            # no species (original behaviour).
+            if config.chemistry_config.species_follow_density_floor:
+
+                def _reset_species_keeping_composition(
+                    species, cell_is_finite, state_at_start, minimum_density
+                ):
+                    density_at_start = state_at_start[
+                        registered_variables.density_index
+                    ]
+                    species_at_start = state_at_start[
+                        species_start : species_start + number_of_species
+                    ]
+                    composition_known = (density_at_start > 0.0) & jnp.all(
+                        jnp.isfinite(species_at_start), axis=0
+                    )
+                    species_of_reset_cell = jnp.where(
+                        composition_known[None, ...],
+                        species_at_start
+                        * (
+                            minimum_density
+                            / jnp.where(composition_known, density_at_start, 1.0)
+                        ),
+                        0.0,
+                    )
+                    return jnp.where(
+                        cell_is_finite[None, ...], species, species_of_reset_cell
+                    )
+
+                def _keep_species(
+                    species, cell_is_finite, state_at_start, minimum_density
+                ):
+                    return species
+
+                # Only on a step with a reset: a step without one (nearly all of
+                # them) passes the species through and reads nothing else.
+                repaired_species = jax.lax.cond(
+                    repaired_cells > 0,
+                    _reset_species_keeping_composition,
+                    _keep_species,
+                    primitive_state[species_start : species_start + number_of_species],
+                    cell_finite,
+                    state.primitive_state,
+                    params.minimum_density,
+                )
+            else:
+                repaired_species = jnp.where(
                     cell_finite[None, ...],
                     primitive_state[species_start : species_start + number_of_species],
                     0.0,
                 )
-            )
+            primitive_state = primitive_state.at[
+                species_start : species_start + number_of_species
+            ].set(repaired_species)
             # The magnetic field is an evolved field too: leaving it non-finite in
             # a repaired void cell reintroduces the nan through the Alfven-speed
             # term of the next CFL estimate. Reset the field to zero there.

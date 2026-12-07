@@ -296,6 +296,35 @@ def _iteration_level_updates(
     #     redistribution, but is skipped when turbulent forcing already runs
     #     ``prot`` each step (via vacuum_protection) to avoid a redundant pass.
     if config.positivity_config.per_step_mode == POSITIVITY_HARD_FLOOR:
+        # The floor adds gas to a cell. The species are number densities, so
+        # without further action the added gas carries none of them and the
+        # cell is left with fewer nuclei than its density implies. With the
+        # option below the species of a floored cell are scaled with its
+        # density, i.e. the added gas has the composition of the cell. A cell
+        # without a positive density has no composition to keep and is left as
+        # it is.
+        if (
+            registered_variables.chemistry_species_active
+            and config.chemistry_config.species_follow_density_floor
+        ):
+            density_before_floor = primitive_state[registered_variables.density_index]
+            raised_by_floor = (density_before_floor > 0.0) & (
+                density_before_floor < params.minimum_density
+            )
+            species_scaling = jnp.where(
+                raised_by_floor,
+                params.minimum_density / jnp.where(raised_by_floor, density_before_floor, 1.0),
+                1.0,
+            )
+            species_start = registered_variables.chemistry_species_index
+            number_of_species = registered_variables.num_chemical_species
+            primitive_state = primitive_state.at[
+                species_start : species_start + number_of_species
+            ].set(
+                primitive_state[species_start : species_start + number_of_species]
+                * species_scaling
+            )
+
         primitive_state = primitive_state.at[registered_variables.density_index].set(
             jnp.maximum(
                 primitive_state[registered_variables.density_index],

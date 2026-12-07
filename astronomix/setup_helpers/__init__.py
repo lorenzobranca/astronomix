@@ -4,6 +4,7 @@
 from astronomix.setup_helpers.chemistry_setup import (
     attach_emulator,
     build_chemistry_from_network_file,
+    enable_consistent_advection,
 )
 from astronomix.setup_helpers.restart import (
     latest_checkpoint_step,
@@ -15,4 +16,5 @@ __all__ = [
     "latest_checkpoint_step",
     "attach_emulator",
     "build_chemistry_from_network_file",
+    "enable_consistent_advection",
 ]

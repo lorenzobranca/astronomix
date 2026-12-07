@@ -142,6 +142,10 @@ def _fv_pallas_evolve_supported(state, config: SimulationConfig) -> bool:
         return False
     if config.cosmic_ray_config.cosmic_rays:
         return False
+    if config.chemistry_config.consistent_advection:
+        # The correction of the species gradients lives in the native
+        # reconstruction only.
+        return False
     if config.diffusion:
         return False
     if config.geometry != 0:  # CARTESIAN == 0
